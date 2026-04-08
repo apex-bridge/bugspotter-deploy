@@ -1,0 +1,377 @@
+# =============================================================================
+# BugSpotter Self-Hosted — Production Docker Compose
+# =============================================================================
+# Usage:
+#   bash install.sh              # First-time setup (generates secrets, starts services)
+#   docker compose up -d         # Start all services
+#   docker compose --profile intelligence up -d   # Start with AI features
+#   docker compose down          # Stop all services
+# =============================================================================
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-common-env: &common-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-bugspotter}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-bugspotter}
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://minio:9000}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-bugspotter-app}
+  S3_SECRET_KEY: ${S3_SECRET_KEY}
+  S3_BUCKET: ${S3_BUCKET:-bugspotter}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_FORCE_PATH_STYLE: "true"
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-minio}
+  SIGNED_URL_EXPIRATION_SECONDS: ${SIGNED_URL_EXPIRATION_SECONDS:-2592000}
+  NODE_ENV: production
+  DEPLOYMENT_MODE: selfhosted
+
+services:
+  # ---------------------------------------------------------------------------
+  # Infrastructure
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: bugspotter-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-bugspotter}
+      POSTGRES_USER: ${POSTGRES_USER:-bugspotter}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bugspotter} -d ${POSTGRES_DB:-bugspotter}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    shm_size: 256m
+    logging: *logging
+    networks:
+      - bugspotter
+
+  redis:
+    image: redis:7-alpine
+    container_name: bugspotter-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory-policy noeviction
+      --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *logging
+    networks:
+      - bugspotter
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    container_name: bugspotter-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *logging
+    networks:
+      - bugspotter
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    container_name: bugspotter-minio-init
+    restart: "on-failure"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET:-bugspotter}
+      MINIO_APP_ACCESS_KEY: ${MINIO_APP_ACCESS_KEY:-bugspotter-app}
+      MINIO_APP_SECRET_KEY: ${MINIO_APP_SECRET_KEY}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "Waiting for MinIO admin API..."
+        for i in $$(seq 1 10); do
+          mc admin info minio > /dev/null 2>&1 && break
+          echo "  Attempt $$i/10 - waiting 3s..."
+          sleep 3
+        done
+
+        echo "Configuring MinIO client..."
+        mc alias set minio http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+
+        echo "Creating bucket (if not exists)..."
+        mc mb --ignore-existing "minio/$${MINIO_BUCKET}"
+
+        echo "Creating application access policy..."
+        cat > /tmp/app-policy.json <<EOF
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": [
+              "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+              "s3:ListBucket", "s3:GetBucketLocation",
+              "s3:ListMultipartUploadParts", "s3:AbortMultipartUpload"
+            ],
+            "Resource": [
+              "arn:aws:s3:::$${MINIO_BUCKET}",
+              "arn:aws:s3:::$${MINIO_BUCKET}/*"
+            ]
+          }]
+        }
+        EOF
+
+        mc admin policy create minio bugspotter-app-policy /tmp/app-policy.json
+        mc admin user add minio "$${MINIO_APP_ACCESS_KEY}" "$${MINIO_APP_SECRET_KEY}"
+        mc admin policy attach minio bugspotter-app-policy --user "$${MINIO_APP_ACCESS_KEY}"
+
+        echo "MinIO initialized: bucket='$${MINIO_BUCKET}', user='$${MINIO_APP_ACCESS_KEY}'"
+    logging: *logging
+    networks:
+      - bugspotter
+
+  # ---------------------------------------------------------------------------
+  # Application
+  # ---------------------------------------------------------------------------
+  api:
+    image: ghcr.io/apex-bridge/bugspotter/api:latest
+    container_name: bugspotter-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - "${API_PORT:-3000}:3000"
+    environment:
+      <<: *common-env
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-24h}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+      REQUIRE_INVITATION_TO_REGISTER: ${REQUIRE_INVITATION_TO_REGISTER:-false}
+      # Email (optional)
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-noreply@localhost}
+      # Retention
+      DEFAULT_RETENTION_DAYS: ${DEFAULT_RETENTION_DAYS:-90}
+      SCREENSHOT_RETENTION_DAYS: ${SCREENSHOT_RETENTION_DAYS:-60}
+      REPLAY_RETENTION_DAYS: ${REPLAY_RETENTION_DAYS:-30}
+      # Intelligence
+      INTELLIGENCE_ENABLED: ${INTELLIGENCE_ENABLED:-false}
+      INTELLIGENCE_API_URL: ${INTELLIGENCE_API_URL:-http://intelligence:8000}
+      INTELLIGENCE_API_KEY: ${INTELLIGENCE_API_KEY:-}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3000/ready"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    logging: *logging
+    networks:
+      - bugspotter
+
+  worker:
+    image: ghcr.io/apex-bridge/bugspotter/api:latest
+    container_name: bugspotter-worker
+    restart: unless-stopped
+    command: ["docker-entrypoint.sh", "worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      <<: *common-env
+      JWT_SECRET: ${JWT_SECRET}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # Worker concurrency
+      WORKER_SCREENSHOT_ENABLED: "true"
+      WORKER_REPLAY_ENABLED: "true"
+      WORKER_INTEGRATION_ENABLED: "true"
+      WORKER_NOTIFICATION_ENABLED: "true"
+      WORKER_SCREENSHOT_CONCURRENCY: ${WORKER_SCREENSHOT_CONCURRENCY:-5}
+      WORKER_REPLAY_CONCURRENCY: ${WORKER_REPLAY_CONCURRENCY:-3}
+      WORKER_INTEGRATION_CONCURRENCY: ${WORKER_INTEGRATION_CONCURRENCY:-10}
+      WORKER_NOTIFICATION_CONCURRENCY: ${WORKER_NOTIFICATION_CONCURRENCY:-5}
+      WORKER_PAYMENT_EVENT_ENABLED: "false"
+      # Intelligence worker
+      WORKER_INTELLIGENCE_ENABLED: ${INTELLIGENCE_ENABLED:-false}
+      WORKER_INTELLIGENCE_CONCURRENCY: ${WORKER_INTELLIGENCE_CONCURRENCY:-1}
+      INTELLIGENCE_API_URL: ${INTELLIGENCE_API_URL:-http://intelligence:8000}
+      INTELLIGENCE_API_KEY: ${INTELLIGENCE_API_KEY:-}
+      # Email
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-noreply@localhost}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3001/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    logging: *logging
+    networks:
+      - bugspotter
+
+  admin:
+    image: ghcr.io/apex-bridge/bugspotter/admin:latest
+    container_name: bugspotter-admin
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${ADMIN_PORT:-80}:80"
+    environment:
+      API_URL: ${API_URL:-}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    logging: *logging
+    networks:
+      - bugspotter
+
+  # ---------------------------------------------------------------------------
+  # Intelligence — AI features (optional)
+  # Enable with: docker compose --profile intelligence up -d
+  # ---------------------------------------------------------------------------
+  intelligence-db:
+    image: pgvector/pgvector:pg16
+    container_name: bugspotter-intelligence-db
+    restart: unless-stopped
+    profiles: [intelligence]
+    environment:
+      POSTGRES_DB: ${INTELLIGENCE_DB_NAME:-bugspotter_intelligence}
+      POSTGRES_USER: ${INTELLIGENCE_DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${INTELLIGENCE_DB_PASSWORD}
+    volumes:
+      - intelligence_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${INTELLIGENCE_DB_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+    networks:
+      - bugspotter
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bugspotter-ollama
+    restart: unless-stopped
+    profiles: [intelligence]
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 10G
+          cpus: "2.0"
+    logging: *logging
+    networks:
+      - bugspotter
+
+  intelligence:
+    image: ghcr.io/apex-bridge/bugspotter-intelligence:latest
+    container_name: bugspotter-intelligence
+    restart: unless-stopped
+    profiles: [intelligence]
+    depends_on:
+      intelligence-db:
+        condition: service_healthy
+    environment:
+      DATABASE_HOST: intelligence-db
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: ${INTELLIGENCE_DB_NAME:-bugspotter_intelligence}
+      DATABASE_USER: ${INTELLIGENCE_DB_USER:-postgres}
+      DATABASE_PASSWORD: ${INTELLIGENCE_DB_PASSWORD}
+      LLM_PROVIDER: ${INTELLIGENCE_LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${INTELLIGENCE_OLLAMA_MODEL:-llama3.1:8b}
+      AUTH_ENABLED: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "1.0"
+    logging: *logging
+    networks:
+      - bugspotter
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  intelligence_db_data:
+  ollama_data:
+
+networks:
+  bugspotter:
+    driver: bridge
