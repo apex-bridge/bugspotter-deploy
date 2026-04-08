@@ -176,6 +176,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      DISABLE_STRICT_RESIDENCY_VALIDATION: "true"
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
       REQUIRE_INVITATION_TO_REGISTER: ${REQUIRE_INVITATION_TO_REGISTER:-false}
       # Email (optional)
